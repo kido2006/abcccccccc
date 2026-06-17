@@ -15,7 +15,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import seaborn as sns
-from sklearn.preprocessing import StandardScaler, MinMaxScaler, RobustScaler
+from sklearn.preprocessing import MinMaxScaler, RobustScaler
 from sklearn.model_selection import train_test_split
 
 if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
@@ -24,10 +24,15 @@ if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
 warnings.filterwarnings("ignore")
 
 # ── Paths ─────────────────────────────────────────────────────────────
-BASE     = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE     = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RAW_DIR  = os.path.join(BASE, "data", "raw")
 PROC_DIR = os.path.join(BASE, "data", "processed")
 FIG_DIR  = os.path.join(BASE, "reports", "figures")
+UTILS_DIR = os.path.join(BASE, "notebooks")
+if UTILS_DIR not in sys.path:
+    sys.path.insert(0, UTILS_DIR)
+from utils import make_feature_preprocessor, transform_feature_frame
+
 for d in [PROC_DIR, FIG_DIR]:
     os.makedirs(d, exist_ok=True)
 
@@ -317,44 +322,73 @@ print(f"[8.3] New features: {NEW_FEATS}")
 print("      Quality label distribution:")
 print(pd.crosstab(df_fe["wine_type"], df_fe["quality_label"]).to_string())
 
-# 8.4 Scaling
+# 8.4 Train / Val / Test split (70 / 15 / 15, stratified by quality)
 X = df_fe[ALL_FEATS].copy()
 y = df_fe[TARGET].copy()
 
-scaler_std  = StandardScaler(); X_std    = pd.DataFrame(scaler_std.fit_transform(X),  columns=ALL_FEATS)
-scaler_mm   = MinMaxScaler();   X_minmax = pd.DataFrame(scaler_mm.fit_transform(X),   columns=ALL_FEATS)
-scaler_rob  = RobustScaler();   X_robust = pd.DataFrame(scaler_rob.fit_transform(X),  columns=ALL_FEATS)
-print(f"[8.4] Three scalers applied: StandardScaler | MinMaxScaler | RobustScaler")
+X_tv_raw, X_test_raw, y_tv, y_test = train_test_split(
+    X, y, test_size=0.15, random_state=42, stratify=y
+)
+X_train_raw, X_val_raw, y_train, y_val = train_test_split(
+    X_tv_raw, y_tv, test_size=0.176, random_state=42, stratify=y_tv
+)
 
-# Scaling comparison figure
-fig, axes = plt.subplots(1, 3, figsize=(15, 5))
-fig.suptitle("Scaling Comparison — Feature Ranges After Transformation", fontsize=13, fontweight="bold")
-labels = ["StandardScaler\n(mean=0, std=1)", "MinMaxScaler\n([0,1])", "RobustScaler\n(median-based)"]
-for ax, Xs, lbl in zip(axes, [X_std, X_minmax, X_robust], labels):
-    ax.boxplot([Xs[c].values for c in ALL_FEATS], labels=ALL_FEATS, vert=False)
-    ax.set_title(lbl, fontsize=10); ax.tick_params(labelsize=7)
-plt.tight_layout()
-fig.savefig(os.path.join(FIG_DIR, "fig09_scaling_comparison.png"), dpi=130, bbox_inches="tight")
-plt.close()
-print("  [OK] fig09_scaling_comparison.png")
-
-# 8.5 Train / Val / Test split (70 / 15 / 15, stratified by quality)
-X_tv, X_test, y_tv, y_test  = train_test_split(X_std, y, test_size=0.15, random_state=42, stratify=y)
-X_train, X_val, y_train, y_val = train_test_split(X_tv, y_tv, test_size=0.176, random_state=42, stratify=y_tv)
-
-pct_tr = len(X_train)/len(X)*100
-pct_vl = len(X_val)/len(X)*100
-pct_ts = len(X_test)/len(X)*100
-print(f"[8.5] Stratified split:")
-print(f"      Train : {len(X_train):>5} ({pct_tr:.1f}%)")
-print(f"      Val   : {len(X_val):>5}   ({pct_vl:.1f}%)")
-print(f"      Test  : {len(X_test):>5}  ({pct_ts:.1f}%)")
+pct_tr = len(X_train_raw)/len(X)*100
+pct_vl = len(X_val_raw)/len(X)*100
+pct_ts = len(X_test_raw)/len(X)*100
+print(f"[8.4] Stratified split:")
+print(f"      Train : {len(X_train_raw):>5} ({pct_tr:.1f}%)")
+print(f"      Val   : {len(X_val_raw):>5}   ({pct_vl:.1f}%)")
+print(f"      Test  : {len(X_test_raw):>5}  ({pct_ts:.1f}%)")
 
 # Verify stratification
 print("\n      Quality distribution per split:")
 for name, yy in [("Train", y_train), ("Val", y_val), ("Test", y_test)]:
     dist = yy.value_counts(normalize=True).sort_index().round(3).to_dict()
     print(f"      {name}: {dist}")
+
+# 8.5 Train-only log1p for skewed non-negative features, then scaling
+preprocessor, preprocessing_info = make_feature_preprocessor(X_train_raw, skew_threshold=1.0)
+print("[8.5] Preprocessing plan:")
+print("      Before preprocessing:")
+print(f"        X_train: {X_train_raw.shape} | X_val: {X_val_raw.shape} | X_test: {X_test_raw.shape}")
+print("      Skewness source: X_train only (threshold abs(skew) > 1.0)")
+print(f"      Log-transform columns: {preprocessing_info['log_transform_cols'] or 'None'}")
+print(f"      Standardize columns: {preprocessing_info['standardize_cols']}")
+
+preprocessor.fit(X_train_raw)
+X_train = transform_feature_frame(preprocessor, X_train_raw, ALL_FEATS)
+X_val = transform_feature_frame(preprocessor, X_val_raw, ALL_FEATS)
+X_test = transform_feature_frame(preprocessor, X_test_raw, ALL_FEATS)
+
+log_transformer = preprocessor.named_steps["log1p_skewed"]
+X_train_logged = log_transformer.transform(X_train_raw)
+X_all_logged = log_transformer.transform(X)
+
+scaler_mm = MinMaxScaler().fit(X_train_logged)
+scaler_rob = RobustScaler().fit(X_train_logged)
+X_minmax = pd.DataFrame(scaler_mm.transform(X_all_logged), columns=ALL_FEATS)
+X_robust = pd.DataFrame(scaler_rob.transform(X_all_logged), columns=ALL_FEATS)
+X_minmax_train = pd.DataFrame(scaler_mm.transform(X_train_logged), columns=ALL_FEATS)
+X_robust_train = pd.DataFrame(scaler_rob.transform(X_train_logged), columns=ALL_FEATS)
+
+print("      After preprocessing:")
+print(f"        X_train: {X_train.shape} | X_val: {X_val.shape} | X_test: {X_test.shape}")
+print(f"      Train mean (StandardScaler): {X_train.mean().abs().max():.6f}")
+print(f"      Train std  (StandardScaler): {X_train.std().mean():.6f}")
+print("      Scalers fitted on X_train only: StandardScaler | MinMaxScaler | RobustScaler")
+
+# Scaling comparison figure
+fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+fig.suptitle("Scaling Comparison — Feature Ranges After Transformation", fontsize=13, fontweight="bold")
+labels = ["StandardScaler\n(mean=0, std=1)", "MinMaxScaler\n([0,1])", "RobustScaler\n(median-based)"]
+for ax, Xs, lbl in zip(axes, [X_train, X_minmax_train, X_robust_train], labels):
+    ax.boxplot([Xs[c].values for c in ALL_FEATS], labels=ALL_FEATS, vert=False)
+    ax.set_title(lbl, fontsize=10); ax.tick_params(labelsize=7)
+plt.tight_layout()
+fig.savefig(os.path.join(FIG_DIR, "fig09_scaling_comparison.png"), dpi=130, bbox_inches="tight")
+plt.close()
+print("  [OK] fig09_scaling_comparison.png")
 
 # ═══════════════════════════════════════════════════════════════════════
 #  STEP 9: SAVE OUTPUTS
@@ -366,7 +400,7 @@ df_final = df_fe[ALL_FEATS + [TARGET, "quality_label", "wine_type"]].copy()
 df_final.to_csv(os.path.join(PROC_DIR, "wine_combined_processed.csv"), index=False)
 print(f"  Saved: wine_combined_processed.csv  {df_final.shape}")
 
-# Train / Val / Test (StandardScaled)
+# Train / Val / Test (log1p-skewed + StandardScaled)
 for name, Xp, yp in [("train", X_train, y_train), ("val", X_val, y_val), ("test", X_test, y_test)]:
     out = Xp.copy(); out[TARGET] = yp.values
     out.to_csv(os.path.join(PROC_DIR, f"{name}.csv"), index=False)
@@ -402,14 +436,15 @@ print(f"""
     [1] Remove duplicates
     [2] Winsorization at [1%, 99%] per feature
     [3] Feature Engineering: free_total_SO2_ratio, acid_ratio, sulphate_alcohol, is_red
-    [4] Scaling: StandardScaler / MinMaxScaler / RobustScaler (all saved)
-    [5] Stratified split: {pct_tr:.0f}% Train | {pct_vl:.0f}% Val | {pct_ts:.0f}% Test
+    [4] Stratified split: {pct_tr:.0f}% Train | {pct_vl:.0f}% Val | {pct_ts:.0f}% Test
+    [5] Train-only preprocessing: log1p skewed features then StandardScaler
+        log1p columns: {preprocessing_info['log_transform_cols'] or 'None'}
 
   OUTPUT
     data/processed/wine_combined_processed.csv  (FE done, no scaling)
-    data/processed/train.csv / val.csv / test.csv  (StandardScaled)
-    data/processed/wine_minmax_scaled.csv
-    data/processed/wine_robust_scaled.csv
+    data/processed/train.csv / val.csv / test.csv  (log1p-skewed + StandardScaled)
+    data/processed/wine_minmax_scaled.csv  (train-fitted log1p + MinMaxScaler)
+    data/processed/wine_robust_scaled.csv  (train-fitted log1p + RobustScaler)
     reports/figures/ -> 9 PNG charts
 """)
 print(sep)

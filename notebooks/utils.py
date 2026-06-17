@@ -19,6 +19,9 @@ from sklearn.metrics import (
     accuracy_score, f1_score, classification_report,
     confusion_matrix
 )
+from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 warnings.filterwarnings("ignore")
 if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
@@ -42,12 +45,118 @@ for d in [MODEL_DIR, RESULTS_DIR, FIG_DIR]:
 TARGET      = "quality"
 LABEL_COL   = "quality_label_enc"      # 0=low, 1=medium, 2=high
 LABEL_NAMES = ["low", "medium", "high"]
+VBD_CLASS_MAP = {"Bad": 0, "Medium": 1, "Good": 2}
+VBD_LABEL_NAMES = ["Bad", "Medium", "Good"]
 
 # ── Data Loaders ──────────────────────────────────────────────────────
 def _split_X_y(df, target_col):
     y = df[target_col].values
     X = df.drop(columns=[target_col])
     return X, y
+
+# ── Feature Preprocessing ─────────────────────────────────────────────
+class SelectedLog1pTransformer(BaseEstimator, TransformerMixin):
+    """Apply log1p to selected non-negative feature columns, preserving order."""
+
+    def __init__(self, columns=None):
+        self.columns = columns
+
+    def fit(self, X, y=None):
+        if isinstance(X, pd.DataFrame):
+            self.feature_names_in_ = list(X.columns)
+        else:
+            self.feature_names_in_ = [f"x{i}" for i in range(np.asarray(X).shape[1])]
+        self.columns_ = [c for c in (self.columns or []) if c in self.feature_names_in_]
+        return self
+
+    def transform(self, X):
+        if isinstance(X, pd.DataFrame):
+            X_out = X.copy()
+        else:
+            X_out = pd.DataFrame(X, columns=self.feature_names_in_)
+        if self.columns_:
+            X_out.loc[:, self.columns_] = np.log1p(X_out[self.columns_])
+        return X_out
+
+    def get_feature_names_out(self, input_features=None):
+        return np.array(input_features or self.feature_names_in_, dtype=object)
+
+def get_numeric_feature_columns(X):
+    """Return numeric feature columns in their current order."""
+    if isinstance(X, pd.DataFrame):
+        return X.select_dtypes(include=[np.number]).columns.tolist()
+    return [f"x{i}" for i in range(np.asarray(X).shape[1])]
+
+def identify_log1p_columns(X_train, numeric_cols=None, skew_threshold=1.0):
+    """Choose skewed, non-negative numeric columns using X_train only."""
+    X_df = X_train if isinstance(X_train, pd.DataFrame) else pd.DataFrame(X_train)
+    numeric_cols = numeric_cols or get_numeric_feature_columns(X_df)
+    skewness = X_df[numeric_cols].skew(numeric_only=True)
+    mins = X_df[numeric_cols].min(numeric_only=True)
+    log_cols = [
+        col for col in numeric_cols
+        if col in skewness.index
+        and abs(skewness[col]) > skew_threshold
+        and mins[col] >= 0
+    ]
+    return log_cols, skewness
+
+def make_feature_preprocessor(X_train, skew_threshold=1.0):
+    """
+    Build an X-only preprocessing pipeline.
+
+    The log-transform column list is derived from X_train only. The returned
+    StandardScaler is fitted later by Pipeline.fit(X_train, y_train), so
+    validation/test data only ever call transform.
+    """
+    numeric_cols = get_numeric_feature_columns(X_train)
+    log_cols, skewness = identify_log1p_columns(
+        X_train, numeric_cols=numeric_cols, skew_threshold=skew_threshold
+    )
+    preprocessor = Pipeline([
+        ("log1p_skewed", SelectedLog1pTransformer(columns=log_cols)),
+        ("scaler", StandardScaler()),
+    ])
+    info = {
+        "skew_threshold": skew_threshold,
+        "log_transform_cols": log_cols,
+        "standardize_cols": numeric_cols,
+        "skewness": skewness.round(4).to_dict(),
+    }
+    return preprocessor, info
+
+def make_standardized_model_pipeline(model, X_train, skew_threshold=1.0):
+    """Wrap a model with train-only log1p selection and StandardScaler."""
+    preprocessor, info = make_feature_preprocessor(X_train, skew_threshold=skew_threshold)
+    return Pipeline([
+        ("preprocess", preprocessor),
+        ("model", model),
+    ]), info
+
+def transform_feature_frame(preprocessor, X, columns=None):
+    """Transform X with a fitted preprocessor and return a DataFrame."""
+    columns = columns or get_numeric_feature_columns(X)
+    return pd.DataFrame(preprocessor.transform(X), columns=columns, index=getattr(X, "index", None))
+
+def print_preprocessing_plan(info, X_train, X_val, X_test):
+    print_section("Preprocessing plan")
+    print("  Before preprocessing:")
+    print(f"    X_train: {X_train.shape} | X_val: {X_val.shape} | X_test: {X_test.shape}")
+    print(f"  Skewness source: X_train only (threshold abs(skew) > {info['skew_threshold']})")
+    print(f"  Log-transform columns: {info['log_transform_cols'] or 'None'}")
+    print(f"  Standardize columns: {info['standardize_cols']}")
+
+def print_preprocessing_after_fit(preprocessor, info, X_train, X_val, X_test):
+    print_section("Preprocessing after fit")
+    Xt_train = preprocessor.transform(X_train)
+    Xt_val = preprocessor.transform(X_val)
+    Xt_test = preprocessor.transform(X_test)
+    print(f"  Log-transform columns: {info['log_transform_cols'] or 'None'}")
+    print(f"  Standardize columns: {info['standardize_cols']}")
+    print("  After preprocessing:")
+    print(f"    X_train: {Xt_train.shape} | X_val: {Xt_val.shape} | X_test: {Xt_test.shape}")
+    print(f"    Train mean max(abs): {np.abs(Xt_train.mean(axis=0)).max():.6f}")
+    print(f"    Train std mean     : {Xt_train.std(axis=0).mean():.6f}")
 
 def load_regression_data():
     """StandardScaled + quality. Dung cho: Linear, Ridge, KNN, SVM (SVR), Neural Net."""
@@ -86,6 +195,75 @@ def load_kmeans_data():
     y_label   = df[LABEL_COL].values
     X = df.drop(columns=[TARGET, LABEL_COL])
     return X, y_quality, y_label
+
+def _validate_vbd_wine_type(wine_type):
+    valid = {"Combined", "Red", "White"}
+    if wine_type not in valid:
+        raise ValueError(f"wine_type must be one of {sorted(valid)}, got {wine_type!r}")
+
+def _load_vbd_split_frames(wine_type="Combined", standardized=False):
+    """Load VBD train/dev/test DataFrames for Combined, Red, or White."""
+    _validate_vbd_wine_type(wine_type)
+    base_vbd = os.path.join(BASE, "vbddataset")
+    if standardized:
+        data_dir = os.path.join(base_vbd, "3 - Standardized", wine_type)
+        return (
+            pd.read_csv(os.path.join(data_dir, "train_standardized.csv")),
+            pd.read_csv(os.path.join(data_dir, "dev_standardized.csv")),
+            pd.read_csv(os.path.join(data_dir, "test_standardized.csv")),
+        )
+    data_dir = os.path.join(base_vbd, "2 - Split", wine_type)
+    return (
+        pd.read_csv(os.path.join(data_dir, "train.csv")),
+        pd.read_csv(os.path.join(data_dir, "dev.csv")),
+        pd.read_csv(os.path.join(data_dir, "test.csv")),
+    )
+
+def _prepare_vbd_classification_frame(df):
+    """Encode VBD quality_class while keeping only numeric model columns."""
+    out = df.copy()
+    out["quality_class_enc"] = out["quality_class"].map(VBD_CLASS_MAP)
+    return out.drop(columns=["type", "quality", "quality_class"])
+
+def _prepare_vbd_regression_frame(df):
+    """Use raw VBD quality score as y; never encode, log, or scale target."""
+    out = df.copy()
+    return out.drop(columns=["type", "quality_class"])
+
+def load_vbd_data(wine_type="Combined"):
+    """Load standardized VBD classification data for Combined, Red, or White."""
+    train, val, test = _load_vbd_split_frames(wine_type=wine_type, standardized=True)
+    train = _prepare_vbd_classification_frame(train)
+    val = _prepare_vbd_classification_frame(val)
+    test = _prepare_vbd_classification_frame(test)
+    return (*_split_X_y(train, "quality_class_enc"),
+            *_split_X_y(val, "quality_class_enc"),
+            *_split_X_y(test, "quality_class_enc"))
+
+def load_vbd_data_unscaled(wine_type="Combined"):
+    """Load raw VBD classification data for Combined, Red, or White."""
+    train, val, test = _load_vbd_split_frames(wine_type=wine_type, standardized=False)
+    train = _prepare_vbd_classification_frame(train)
+    val = _prepare_vbd_classification_frame(val)
+    test = _prepare_vbd_classification_frame(test)
+    return (*_split_X_y(train, "quality_class_enc"),
+            *_split_X_y(val, "quality_class_enc"),
+            *_split_X_y(test, "quality_class_enc"))
+
+def load_vbd_regression_data(wine_type="Combined", standardized=False):
+    """
+    Load VBD regression data with raw quality score as y.
+
+    standardized=False is the default so model pipelines can fit log1p +
+    StandardScaler on X_train only, matching the classification workflow.
+    """
+    train, val, test = _load_vbd_split_frames(wine_type=wine_type, standardized=standardized)
+    train = _prepare_vbd_regression_frame(train)
+    val = _prepare_vbd_regression_frame(val)
+    test = _prepare_vbd_regression_frame(test)
+    return (*_split_X_y(train, "quality"),
+            *_split_X_y(val, "quality"),
+            *_split_X_y(test, "quality"))
 
 # ── Evaluation ────────────────────────────────────────────────────────
 def evaluate_regression(y_true, y_pred, split_name="Test", verbose=True):

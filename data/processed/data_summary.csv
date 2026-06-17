@@ -1,0 +1,14 @@
+File,Status
+regression/train.csv,OK
+regression/val.csv,OK
+regression/test.csv,OK
+regression/train_unscaled.csv,OK
+regression/val_unscaled.csv,OK
+regression/test_unscaled.csv,OK
+classification/train_clf.csv,OK
+classification/val_clf.csv,OK
+classification/test_clf.csv,OK
+classification/train_clf_unscaled.csv,OK
+classification/val_clf_unscaled.csv,OK
+classification/test_clf_unscaled.csv,OK
+clustering/kmeans_full_scaled.csv,OK

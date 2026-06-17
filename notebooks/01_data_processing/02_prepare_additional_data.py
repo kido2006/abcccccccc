@@ -4,16 +4,16 @@
 Tạo ĐẦY ĐỦ tất cả data files cần thiết cho mọi model:
 
   REGRESSION (target = quality score 3-9)
-  ├── train.csv / val.csv / test.csv                 StandardScaled
+  ├── train.csv / val.csv / test.csv                 log1p-skewed + StandardScaled
   ├── train_unscaled.csv / val_unscaled.csv / test_unscaled.csv   Unscaled
   └── (wine_minmax_scaled.csv & wine_robust_scaled.csv)  — đã có
 
   CLASSIFICATION (target = quality_label_enc: 0=low, 1=medium, 2=high)
-  ├── train_clf.csv / val_clf.csv / test_clf.csv     StandardScaled
+  ├── train_clf.csv / val_clf.csv / test_clf.csv     log1p-skewed + StandardScaled
   └── train_clf_unscaled.csv / val_clf_unscaled.csv / test_clf_unscaled.csv  Unscaled
 
   K-MEANS (clustering analysis — cần full dataset)
-  └── kmeans_full_scaled.csv                         StandardScaled, tất cả 5318 mẫu + quality + label
+  └── kmeans_full_scaled.csv                         train-fitted log1p + StandardScaled, tất cả 5318 mẫu + quality + label
 
   VERIFICATION
   └── data_summary.csv                               Tóm tắt tất cả files
@@ -23,17 +23,21 @@ import os, sys, io
 import pandas as pd
 import numpy as np
 from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler
 
 if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
-BASE     = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE     = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PROC_DIR = os.path.join(BASE, "data", "processed")
 REG_DIR  = os.path.join(PROC_DIR, "regression")
 CLF_DIR  = os.path.join(PROC_DIR, "classification")
 CLU_DIR  = os.path.join(PROC_DIR, "clustering")
 FULL_DIR = os.path.join(PROC_DIR, "full")
+
+UTILS_DIR = os.path.join(BASE, "notebooks")
+if UTILS_DIR not in sys.path:
+    sys.path.insert(0, UTILS_DIR)
+from utils import make_feature_preprocessor, transform_feature_frame
 
 for d in [REG_DIR, CLF_DIR, CLU_DIR, FULL_DIR]:
     os.makedirs(d, exist_ok=True)
@@ -86,17 +90,25 @@ X_tr, X_vl, y_r_tr, y_r_vl, y_c_tr, y_c_vl = train_test_split(
 print(f"    Train: {len(X_tr)} | Val: {len(X_vl)} | Test: {len(X_te)}")
 
 # ══════════════════════════════════════════════════════════════════════
-# 3. FIT STANDARD SCALER ON TRAIN ONLY (prevent data leakage)
+# 3. LOG1P SKEWED FEATURES + STANDARD SCALER ON TRAIN ONLY
 # ══════════════════════════════════════════════════════════════════════
-print("\n[3] Fitting StandardScaler on train set only...")
-scaler = StandardScaler()
-scaler.fit(X_tr)
+print("\n[3] Fitting log1p + StandardScaler pipeline on train set only...")
+preprocessor, preprocessing_info = make_feature_preprocessor(X_tr, skew_threshold=1.0)
 
-X_tr_std = pd.DataFrame(scaler.transform(X_tr), columns=FEAT_COLS)
-X_vl_std = pd.DataFrame(scaler.transform(X_vl), columns=FEAT_COLS)
-X_te_std = pd.DataFrame(scaler.transform(X_te), columns=FEAT_COLS)
+print("    Before preprocessing:")
+print(f"      X_train: {X_tr.shape} | X_val: {X_vl.shape} | X_test: {X_te.shape}")
+print("    Skewness source: X_train only (threshold abs(skew) > 1.0)")
+print(f"    Log-transform columns: {preprocessing_info['log_transform_cols'] or 'None'}")
+print(f"    Standardize columns: {preprocessing_info['standardize_cols']}")
 
-# Verify scaling
+preprocessor.fit(X_tr)
+
+X_tr_std = transform_feature_frame(preprocessor, X_tr, FEAT_COLS)
+X_vl_std = transform_feature_frame(preprocessor, X_vl, FEAT_COLS)
+X_te_std = transform_feature_frame(preprocessor, X_te, FEAT_COLS)
+
+print("    After preprocessing:")
+print(f"      X_train: {X_tr_std.shape} | X_val: {X_vl_std.shape} | X_test: {X_te_std.shape}")
 print(f"    Train mean (should be ~0): {X_tr_std.mean().abs().max():.6f}")
 print(f"    Train std  (should be ~1): {X_tr_std.std().mean():.6f}")
 print(f"    Val  mean  (leakage check): {X_vl_std.mean().abs().max():.6f} (small OK)")
@@ -140,7 +152,7 @@ save_csv(X_vl, y_c_vl, "quality_label_enc", "val_clf_unscaled.csv",       CLF_DI
 save_csv(X_te, y_c_te, "quality_label_enc", "test_clf_unscaled.csv",      CLF_DIR)
 
 print("\n[4e] K-MEANS — Full dataset StandardScaled (all 5318 samples)")
-X_full_std = pd.DataFrame(scaler.transform(X), columns=FEAT_COLS)
+X_full_std = transform_feature_frame(preprocessor, X, FEAT_COLS)
 X_full_std = X_full_std.reset_index(drop=True)
 X_full_std[TARGET]              = y_r.values
 X_full_std["quality_label_enc"] = y_c.values
@@ -219,7 +231,7 @@ print("  [6] CLASS BALANCE — Classification splits")
 print("=" * 65)
 
 for fname in ["train_clf.csv", "val_clf.csv", "test_clf.csv"]:
-    d = pd.read_csv(os.path.join(PROC_DIR, fname))
+    d = pd.read_csv(os.path.join(CLF_DIR, fname))
     vc = d["quality_label_enc"].value_counts().sort_index()
     line = f"  {fname:<30}"
     for v, name in [(0,"low"),(1,"medium"),(2,"high")]:
